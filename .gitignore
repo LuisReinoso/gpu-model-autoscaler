@@ -4,3 +4,5 @@ grafana/data/
 prometheus/data/
 .commandcode/
 proxy/proxy
+summary.json
+__pycache__/

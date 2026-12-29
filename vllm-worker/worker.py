@@ -1,82 +1,73 @@
-import argparse
+"""Stub worker: answers like an OpenAI-compatible server without loading a model."""
 import asyncio
-import time
+import os
 import random
-from concurrent.futures import ThreadPoolExecutor
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
-from prometheus_client import Counter, Histogram, Gauge, generate_latest
+import time
 
-executor = ThreadPoolExecutor(max_workers=8)
+import uvicorn
+from fastapi import FastAPI, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, generate_latest
 
-TOKENS_TOTAL = Counter("vllm_tokens_total", "Total tokens generated")
-REQUESTS_TOTAL = Counter("vllm_requests_total", "Total inference requests")
-LATENCY = Histogram("vllm_latency_seconds", "Request latency")
-GPU_UTIL = Gauge("vllm_gpu_utilization", "GPU utilization percentage")
+LATENCY = float(os.environ.get("STUB_LATENCY", "0.3"))
+SLOTS = 8  # requests at which the stub reports 100% utilization
+WORDS = "the model inference scalable autoscaling GPU tokens pipeline latency serving".split()
 
-def fake_tokens(prompt: str, max_tokens: int):
-    words = [
-        "the", "model", "inference", "scalable", "infrastructure",
-        "autoscaling", "GPU", "tokens", "processing", "pipeline",
-        "throughput", "latency", "optimized", "distributed", "serving",
-    ]
-    tokens = []
-    for _ in range(max_tokens):
-        tokens.append(random.choice(words))
-    return " ".join(tokens)
+REQUESTS = Counter("stub_requests_total", "Total inference requests")
+INFLIGHT = Gauge("stub_inflight_requests", "Requests being served")
+
+app = FastAPI()
+inflight = 0
 
 
-def run_inference(prompt: str, max_tokens: int):
-    start = time.time()
-    output = fake_tokens(prompt, min(max_tokens, 200))
-    elapsed = time.time() - start
+async def generate(body: dict) -> tuple[str, dict]:
+    global inflight
+    inflight += 1
+    INFLIGHT.set(inflight)
+    try:
+        await asyncio.sleep(LATENCY)
+    finally:
+        inflight -= 1
+        INFLIGHT.set(inflight)
+    REQUESTS.inc()
+    count = min(int(body.get("max_tokens") or 100), 200)
+    usage = {"prompt_tokens": 0, "completion_tokens": count, "total_tokens": count}
+    return " ".join(random.choice(WORDS) for _ in range(count)), usage
 
-    REQUESTS_TOTAL.inc()
-    TOKENS_TOTAL.inc(max_tokens)
-    GPU_UTIL.set(random.uniform(40, 95))
-    LATENCY.observe(elapsed)
 
+def envelope(kind: str, body: dict, choice: dict, usage: dict) -> dict:
     return {
-        "id": f"cmpl-{random.randint(1000,9999)}",
-        "object": "text_completion",
+        "id": f"stub-{random.randrange(10**9)}",
+        "object": kind,
         "created": int(time.time()),
-        "model": "mistral-7b-stub",
-        "choices": [{"text": output, "index": 0, "finish_reason": "stop"}],
-        "usage": {
-            "prompt_tokens": len(prompt.split()),
-            "completion_tokens": max_tokens,
-            "total_tokens": len(prompt.split()) + max_tokens,
-        },
+        "model": body.get("model", "stub"),
+        "choices": [{"index": 0, "finish_reason": "stop", **choice}],
+        "usage": usage,
     }
 
 
-app = FastAPI()
-
 @app.post("/v1/completions")
-@app.post("/v1/chat/completions")
 async def completions(request: Request):
     body = await request.json()
-    max_tokens = body.get("max_tokens", 100)
-    prompt = body.get("prompt", body.get("messages", [{}])[0].get("content", ""))
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(executor, run_inference, prompt, max_tokens)
+    text, usage = await generate(body)
+    return envelope("text_completion", body, {"text": text}, usage)
+
+
+@app.post("/v1/chat/completions")
+async def chat(request: Request):
+    body = await request.json()
+    text, usage = await generate(body)
+    return envelope("chat.completion", body, {"message": {"role": "assistant", "content": text}}, usage)
 
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "gpu_utilization": GPU_UTIL._value.get()}
+    return {"status": "healthy", "gpu_utilization": min(100.0, 100.0 * inflight / SLOTS)}
 
 
 @app.get("/metrics")
 async def metrics():
-    return generate_latest()
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--workers", type=int, default=1)
-    args = parser.parse_args()
-    import uvicorn
-    uvicorn.run(app, host=args.host, port=args.port, workers=args.workers, log_level="info")
+    uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)

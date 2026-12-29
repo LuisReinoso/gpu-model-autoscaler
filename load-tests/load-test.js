@@ -2,6 +2,7 @@ import http from 'k6/http';
 import { check, sleep } from 'k6';
 
 export const options = {
+  summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)'],
   stages: [
     { duration: '20s', target: 10 },
     { duration: '30s', target: 30 },
@@ -78,7 +79,7 @@ export function handleSummary(data) {
   output += `Total Requests:   ${totalReqs}\n`;
   output += `Throughput:       ${(metrics.http_reqs.values.rate || 0).toFixed(2)} req/s\n`;
   output += `Failed Rate:      ${(failedRate * 100).toFixed(2)}%\n`;
-  output += `P50 Latency:      ${duration.avg.toFixed(2)}ms\n`;
+  output += `P50 Latency:      ${duration.med.toFixed(2)}ms\n`;
   output += `P90 Latency:      ${(duration['p(90)'] || 0).toFixed(2)}ms\n`;
   output += `P95 Latency:      ${(duration['p(95)'] || 0).toFixed(2)}ms\n`;
   output += `P99 Latency:      ${(duration['p(99)'] || 0).toFixed(2)}ms\n`;
@@ -90,7 +91,7 @@ export function handleSummary(data) {
       total_requests: totalReqs,
       throughput: (metrics.http_reqs.values.rate || 0).toFixed(2),
       error_rate: (failedRate * 100).toFixed(2),
-      p50_latency_ms: duration.avg.toFixed(2),
+      p50_latency_ms: duration.med.toFixed(2),
       p95_latency_ms: (duration['p(95)'] || 0).toFixed(2),
       p99_latency_ms: (duration['p(99)'] || 0).toFixed(2),
     }, null, 2),

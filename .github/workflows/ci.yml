@@ -1,0 +1,37 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: proxy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.21"
+          cache-dependency-path: proxy/go.sum
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race -cover ./...
+
+  stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build vllm-worker proxy
+      - name: A request goes through the proxy to the worker
+        run: >
+          curl --fail --silent --show-error --retry 20 --retry-delay 2 --retry-all-errors
+          http://localhost:8080/v1/completions
+          -H "Content-Type: application/json" -d '{"prompt":"hi","max_tokens":5}'
+      - if: failure()
+        run: docker compose logs

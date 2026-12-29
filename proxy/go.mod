@@ -1,4 +1,4 @@
-module github.com/luis/command-code-apply
+module github.com/LuisReinoso/gpu-model-autoscaler/proxy
 
 go 1.18
 

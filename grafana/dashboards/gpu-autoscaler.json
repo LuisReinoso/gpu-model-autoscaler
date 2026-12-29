@@ -42,9 +42,9 @@
       "id": 2,
       "options": { "colorMode": "background", "orientation": "auto", "reduceOptions": { "values": false } },
       "targets": [
-        { "expr": "gpu_autoscaler_queue_depth", "legendFormat": "Queue" }
+        { "expr": "gpu_autoscaler_inflight_requests", "legendFormat": "In flight" }
       ],
-      "title": "Queue Depth",
+      "title": "Requests in Flight",
       "type": "gauge"
     },
     {
