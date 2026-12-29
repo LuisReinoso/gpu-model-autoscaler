@@ -11,7 +11,3 @@ scrape_configs:
     static_configs:
       - targets:
           - 'vllm-worker:8000'
-
-  - job_name: 'redis'
-    static_configs:
-      - targets: ['redis-exporter:9121']

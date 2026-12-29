@@ -1,110 +1,88 @@
 # GPU Model Autoscaler
 
-Dynamic GPU autoscaling infrastructure for self-hosted LLM inference. Proxies requests to vLLM workers, monitors latency/throughput, and auto-scales GPU instances up/down via cloud APIs.
+[![CI](https://github.com/LuisReinoso/gpu-model-autoscaler/actions/workflows/ci.yml/badge.svg)](https://github.com/LuisReinoso/gpu-model-autoscaler/actions/workflows/ci.yml)
 
-## Architecture
+An OpenAI-compatible proxy in Go that balances requests across vLLM workers, and launches or terminates GPU instances as load changes.
 
 ```
-Client → Proxy (Go) → vLLM Workers (GPU instances)
-              ↓
-       Autoscaler Controller → Cloud API (RunPod / Lambda Labs)
-              ↓
-       Prometheus → Grafana
+Client -> Proxy (Go) -> vLLM workers
+             |
+             +-> control loop -> Runpod / Lambda Cloud API
+             +-> /metrics -> Prometheus -> Grafana
 ```
 
-## Features
-
-- **Self-hosted LLMs** with vLLM for high-throughput inference
-- **Load balancer** with least-connections + health checks
-- **Autoscaling** based on queue depth, latency, and GPU utilization
-- **Multi-cloud GPU support** — RunPod and Lambda Labs APIs
-- **Request queuing** with Redis overflow buffer
-- **Prometheus metrics** for inference latency, throughput, GPU utilization
-- **Grafana dashboard** with real-time autoscaling decisions
-
-## Quick Start
-
-### Prerequisites
-
-- Docker and Docker Compose
-- Go 1.18+ (for building the proxy locally)
-- k6 (for load testing)
-
-### Run the stack
+## Try it without a GPU
 
 ```bash
 git clone https://github.com/LuisReinoso/gpu-model-autoscaler.git
 cd gpu-model-autoscaler
+COOLDOWN_SCALE_UP=10s COOLDOWN_SCALE_DOWN=15s docker compose up -d --build
 
-# Start all services (stub mode, no GPU required)
-docker compose up -d
-
-# Verify everything is up
-curl http://localhost:8080/health
-curl http://localhost:8001/health
+k6 run load-tests/load-test.js
+watch curl -s localhost:8080/admin/workers   # in another terminal
 ```
 
-### Run a load test
+The stub worker takes 0.3 s per answer and generates random words. Launched stub workers all point at that same container, so this shows the control loop, not extra capacity. Grafana is on http://localhost:3000 (admin/admin) and Prometheus on http://localhost:9090.
+
+For real inference on a local NVIDIA GPU:
 
 ```bash
-# Install k6 if you don't have it: https://k6.io/docs/get-started/installation/
-cd load-tests && k6 run load-test.js
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 ```
 
-### View metrics
+## How scaling works
 
-- **Grafana**: http://localhost:3000 (admin/admin) — dashboard "GPU Autoscaler"
-- **Prometheus**: http://localhost:9090
-- **Proxy metrics**: http://localhost:8080/metrics
-- **Worker list**: http://localhost:8080/admin/workers
+Every 5 seconds the control loop checks the health of all workers and computes the requests in flight per worker.
 
-## Stack
+- **Up**: load above `SCALE_UP_THRESHOLD` launches one worker, then waits `COOLDOWN_SCALE_UP`. Workers that are still booting count as capacity, so a slow boot does not cause a burst of launches.
+- **Down**: load has to stay below `SCALE_DOWN_THRESHOLD` for all of `COOLDOWN_SCALE_DOWN`. The newest worker stops getting requests, finishes the ones it has, and is terminated.
+- **Cost guards**: `MAX_WORKERS` includes draining workers. A worker that does not become healthy within `BOOT_TIMEOUT` is terminated. A failed termination is retried until the provider confirms it.
+- Workers listed in `WORKER_URLS` are never terminated, because the proxy did not launch them.
 
-| Component | Tech |
-|-----------|------|
-| Inference | vLLM (Llama 3, Mistral, etc.) |
-| Proxy/LB | Go + net/http |
-| Queue | Redis |
-| Metrics | Prometheus |
-| Dashboard | Grafana |
-| Cloud GPU | RunPod / Lambda Labs API |
+## Cloud providers
+
+Set `CLOUD_PROVIDER` to `runpod` or `lambda` and fill in the keys from [.env.example](.env.example). Both launch the `vllm/vllm-openai` image with `MODEL_NAME`.
+
+The provider code follows the published API schemas and is tested against mock servers. It has not been run against live accounts yet, so start with a low `MAX_WORKERS`.
 
 ## Endpoints
 
-- `POST /v1/completions` — OpenAI-compatible completions
-- `POST /v1/chat/completions` — OpenAI-compatible chat
-- `GET /health` — proxy health (also `:8001` for worker health)
-- `GET /metrics` — Prometheus metrics
-- `GET /admin/workers` — current workers and their status
-- `GET /admin/scale/up` — manual scale up trigger
-- `GET /admin/scale/down` — manual scale down trigger
+| Route | Purpose |
+|---|---|
+| `/v1/*` | Forwarded to the least loaded worker, streaming included |
+| `GET /health`, `GET /metrics` | Proxy health and Prometheus metrics |
+| `GET /admin/workers` | Workers, their state and their load |
+| `POST /admin/scale/up`, `POST /admin/scale/down` | Manual scaling |
 
-## Metrics
+Set `ADMIN_TOKEN` to require `Authorization: Bearer <token>` on `/admin`.
 
-- `gpu_autoscaler_requests_total`
-- `gpu_autoscaler_request_duration_seconds`
-- `gpu_autoscaler_queue_depth`
-- `gpu_autoscaler_active_workers`
-- `gpu_autoscaler_gpu_utilization`
-- `gpu_autoscaler_scale_events_total`
+## Known limits
+
+- State is in memory. After a restart the proxy does not recover the workers it had launched; it logs their ids on shutdown.
+- With no healthy worker, requests get a 503 instead of waiting in a queue.
+- Launched workers have no authentication of their own, and on Lambda the firewall has to allow port 8000.
 
 ## Benchmarks
 
-### Stub mode (no GPU, validates full pipeline)
+### Stub worker
+
+40 seconds, up to 50 virtual users, with the cooldowns above and `MAX_WORKERS=4`:
 
 ```bash
-cd load-tests && PROXY_URL=http://localhost:8080 k6 run load-test.js
+k6 run --stage 5s:30,30s:50,5s:0 load-tests/load-test.js
 ```
 
 | Metric | Value |
 |--------|-------|
-| Total Requests | 7,895 |
-| Throughput | 78.8 req/s |
-| Error Rate | 0.00% |
-| P50 Latency | 1.91ms |
-| P95 Latency | 3.29ms |
+| Requests | 2,329 |
+| Errors | 0 |
+| P50 latency | 301.8 ms (300 ms is the simulated inference) |
+| P99 latency | 303.5 ms |
+| Workers | 1 to 4 |
 
-### GPU mode (RTX 4080 — Qwen 2.5 1.5B, real inference)
+### RTX 4080, Qwen 2.5 1.5B
+
+Measured in June 2026, before the control loop was rewritten.
 
 ```bash
 python3 -m vllm.entrypoints.openai.api_server \
@@ -119,18 +97,15 @@ k6 run load-tests/load-test.js
 | Total Requests | 765 |
 | Throughput | 12.7 req/s |
 | Error Rate | 0.00% |
-| P50 Latency | 315ms |
-| P95 Latency | 324ms |
+| Mean latency | 315ms |
+| P95 latency | 324ms |
 
-### Reproduce
+## Tests
 
 ```bash
-git clone https://github.com/LuisReinoso/gpu-model-autoscaler.git
-cd gpu-model-autoscaler
-docker compose up -d --build   # stub mode (no GPU needed)
-k6 run load-tests/load-test.js
+cd proxy && go test -race ./...
 ```
 
 ## License
 
-MIT
+[MIT](LICENSE)

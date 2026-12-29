@@ -1,0 +1,15 @@
+# Real inference on a local NVIDIA GPU:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+services:
+  vllm-worker:
+    image: ${WORKER_IMAGE:-vllm/vllm-openai:latest}
+    build: !reset null
+    command: ["--model", "${MODEL_NAME:-Qwen/Qwen2.5-1.5B-Instruct}"]
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
